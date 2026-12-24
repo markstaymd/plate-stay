@@ -7,8 +7,10 @@
 // Plate's `serialize({ withBlockId: true })` writes a block id into the `.md` "to enable
 // AI comment tracking", but stops there:
 //   - No reader. Its `deserializeMd` has no handler for the `<block>` element, so the
-//     wrapper hits a default fallback that flattens it to a paragraph of literal
-//     `<block …>` text and recovers no id. The round-trip is lossy.
+//     wrapper hits a default fallback that turns it into a paragraph of literal
+//     `<block …>` text and recovers no id and no block type. Through 53.3.17 the fallback
+//     also flattens the content and drops inline marks, so re-importing corrupts the
+//     document; from 53.3.18 it keeps the source as raw text and writes it back on save.
 //   - No hash. The wrapper is an id and nothing else, so a comment anchored to a block
 //     cannot tell that the block's content changed underneath it , which is the whole
 //     point of "comment tracking".
@@ -31,8 +33,9 @@ export { UnsupportedPlateBlock };
  * The reader Plate lacks. `rules.block` intercepts every `<block id="x">…</block>`; we
  * deserialize the wrapper's single child normally , its real type (heading, paragraph,
  * blockquote, fenced code) survives , then stamp Plate's id onto the produced node. With
- * no `block` rule (the Plate default) the same wrapper flattens to a paragraph of literal
- * text with no id.
+ * no `block` rule (the Plate default) the same wrapper becomes a paragraph of literal text
+ * with no id and no block type, at every version; only through 53.3.17 is its content
+ * flattened as well.
  *
  * Fail-safe, matching the bridge's intent: stamp ONLY when the wrapper maps 1:1 to a
  * single block carrying a usable id. A missing id, or a body that converted to several

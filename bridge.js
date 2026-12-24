@@ -3,16 +3,18 @@
 // Plate's `@platejs/markdown` `serialize({ withBlockId: true })` wraps each block as
 // an MDX-flow element `<block id="…">…</block>` with a 2-space-indented body, "to
 // enable AI comment tracking". It is serialize-only: its own deserialize recovers no
-// ids and corrupts content (heading/code/quote flatten to paragraphs, inline marks
-// drop). markstay supplies the missing half: a stable id (SPEC §6), a body hash as
-// drift evidence (SPEC §8), and §9 recovery, all carried in an invisible trailing
-// comment instead of a visible wrapper.
+// ids and turns each wrapper into a paragraph of literal `<block …>` text, so a heading,
+// code block or quote inside it loses its type. Through 53.3.17 that also flattens the
+// content and drops inline marks, which corrupts the document on re-import; from 53.3.18
+// the paragraph keeps the source as raw text and a save writes it back. markstay supplies
+// the missing half: a stable id (SPEC §6), a body hash as drift evidence (SPEC §8), and
+// §9 recovery, all carried in an invisible trailing comment instead of a visible wrapper.
 //
 // This bridge is a string-level, fail-closed converter, NOT a general MDX parser. It
 // honours Plate's own block boundaries (it never re-segments) and rejects any wrapper
-// it cannot map 1:1 rather than silently corrupting it (the opposite of Plate's
-// deserialize). It introduces no new marker syntax: `<block id>` is foreign input it
-// translates; output is plain CommonMark + standard `<!-- stay: -->` markers.
+// it cannot map 1:1 rather than silently corrupting it. It introduces no new marker
+// syntax: `<block id>` is foreign input it translates; output is plain CommonMark +
+// standard `<!-- stay: -->` markers.
 //
 // Supported subset (v1): a wrapper maps cleanly only when its dedented body is a
 // single blank-line block (SPEC §5 baseline) AND that block is one of the four kinds
@@ -41,6 +43,7 @@ import {
   formatMarker,
   segmentBlankLine,
   parseDocument,
+  fenceState,
 } from "markstay";
 
 // Written-hash precision: match `stamp`'s DEFAULT_HASH_LENGTH so bridged output is
@@ -61,7 +64,17 @@ const LIST_ITEM_RE = /^[ \t]*([*+-]|\d{1,9}[.)])([ \t]|$)/;
 const HEADING_RE = /^#{1,6}([ \t]|$)/;
 const THEMATIC_BREAK_RE = /^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$/;
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})/;
-const FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+// CommonMark 4.5: a close is indented at most three spaces and carries no info string.
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/** True if `line` closes a fence opened by the run `open` (same character, as long). */
+const closesFence = (line, open) => {
+  const close = FENCE_CLOSE_RE.exec(line);
+  return close !== null && close[1][0] === open[0] && close[1].length >= open.length;
+};
+
+/** `closesFence` as MDX reads it: with no indented code, a close has any indentation. */
+const closesMdxFence = (line, open) => closesFence(line.replace(/^[ \t]+/, ""), open);
 
 // A GFM table delimiter row: only pipes, dashes, colons and whitespace, with at least
 // one pipe (distinguishes it from a thematic break) and one dash.
@@ -87,14 +100,7 @@ export class UnsupportedPlateBlock extends Error {
 /** True if a fenced block (first line a fence opener) has a matching closing fence. */
 function fenceClosed(lines) {
   const open = FENCE_OPEN_RE.exec(lines[0]);
-  if (!open) return false;
-  const ch = open[1][0];
-  const len = open[1].length;
-  for (let i = 1; i < lines.length; i += 1) {
-    const close = FENCE_CLOSE_RE.exec(lines[i]);
-    if (close && close[1][0] === ch && close[1].length >= len) return true;
-  }
-  return false;
+  return open !== null && lines.slice(1).some((line) => closesMdxFence(line, open[1]));
 }
 
 // Why each non-accepted kind is rejected, for the fail-closed error message.
@@ -103,7 +109,7 @@ const REJECT_REASON = {
     "wraps a list item; this adapter does not implement child identity " +
     "(SPEC §§5.5-5.6 are optional under §16)",
   "unclosed-fence":
-    "wraps an unclosed code fence; the trailing marker would land inside the fence",
+    "leaves a code fence unclosed; the trailing marker would land inside the fence",
   "thematic-break": "wraps a thematic break, not a v1-supported block kind",
   table:
     "wraps a table; Plate's table wrapping was not validated in Phase 0, rejected in v1",
@@ -119,6 +125,8 @@ function classifyBlock(content) {
   const lines = content.split("\n");
   const first = lines[0];
   if (LIST_ITEM_RE.test(first)) return "list";
+  // Whatever the block starts with, a marker after a fence left open is its content.
+  if (fenceState(content).openAfter.has(lines.length)) return "unclosed-fence";
   if (HEADING_RE.test(first)) return "heading";
   if (first.startsWith(">")) return "blockquote";
   if (FENCE_OPEN_RE.test(first)) return fenceClosed(lines) ? "fence" : "unclosed-fence";
@@ -140,10 +148,7 @@ function assertResavedBlock(content, kind, id) {
     single = lines.length === 1;
   } else if (kind === "fence") {
     const open = FENCE_OPEN_RE.exec(lines[0])[1];
-    const closeAt = lines.findIndex((line, i) => {
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      return i > 0 && close && close[1][0] === open[0] && close[1].length >= open.length;
-    });
+    const closeAt = lines.findIndex((line, i) => i > 0 && closesFence(line, open));
     single = closeAt === lines.length - 1 &&
       (open[0] !== "`" || !lines[0].slice(open.length).includes("`"));
   } else {
@@ -299,40 +304,70 @@ export function fromPlate(md) {
   return rendered.length ? rendered.join("\n\n") + "\n" : "";
 }
 
-// Code-fence-aware guard: a markstay marker INSIDE a code fence (or on a fence
-// delimiter line, e.g. an info string) is content, not a real marker, but the raw-
-// text marker scan (markers.js) would treat it as one and stripMarkers would corrupt
-// the fence. Reject that case rather than mangle it.
+// Code-fence-aware guard. `toPlate` output crosses two readers that close a fence
+// differently. markstay reads the core's line rule (`fenceState`, SPEC §3.3), where a closing
+// fence is indented at most three spaces. Plate reads MDX, which has no
+// indented code, so a fence opens and closes at any indentation; that also covers a fence
+// indented under a list item, which the core's line rule can miss. A marker that either
+// reading puts inside a fence, or on a fence delimiter line, is content and not a real
+// marker, so the document is refused rather than mangled.
+//
+// Where an over-indented run ends a fence for MDX alone, the re-wrapped block can reach
+// Plate as different blocks, or as literal text with no id, so that is refused too. Plate
+// writes a longer outer fence around such a line, and that form converts. The line rule
+// does not track list items, so a list item's fence that opens at most three spaces in and
+// closes four or more columns in is refused with it, though CommonMark can read that as a
+// close. No reading here sees a fence that opens on the same line as a container prefix
+// (`> ~~~`, `- ~~~`).
 function assertNoMarkerInFence(norm) {
-  let fence = null; // { char, len } while a fence is open
-  for (const ln of norm.split("\n")) {
-    if (fence) {
-      const close = FENCE_CLOSE_RE.exec(ln);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
-        fence = null;
-        continue;
-      }
-      if (MARKER_LIKE.test(ln)) {
-        throw new UnsupportedPlateBlock(
-          `markstay marker inside a code fence: ${JSON.stringify(ln)} ` +
-            `(cannot be re-wrapped as a Plate <block>)`
-        );
-      }
-    } else {
-      const open = FENCE_OPEN_RE.exec(ln);
-      if (open) {
-        // The opener line itself can carry marker-shaped text (an info string); that
-        // is fence metadata the marker scan would misread, so reject it too.
-        if (MARKER_LIKE.test(ln)) {
-          throw new UnsupportedPlateBlock(
-            `markstay marker on a code-fence line: ${JSON.stringify(ln)} ` +
-              `(cannot be re-wrapped as a Plate <block>)`
-          );
-        }
-        fence = { char: open[1][0], len: open[1].length };
-      }
+  const lines = norm.split("\n");
+  const { inside, openAfter } = fenceState(norm);
+  const mdx = mdxFences(lines, isFenceOpener);
+  // Any line starting with a run counts here, which can only refuse more.
+  const loose = mdxFences(lines, () => true);
+  lines.forEach((ln, i) => {
+    const closesOnlyInMdx = mdx.closes.has(i) && openAfter.has(i + 1);
+    if (closesOnlyInMdx && /^(?: {4}| {0,3}\t)/.test(ln)) {
+      throw new UnsupportedPlateBlock(
+        `over-indented fence run inside a code fence: ${JSON.stringify(ln)} (content to ` +
+          `markstay, but Plate's MDX reader closes the fence there; use a longer outer fence)`
+      );
     }
-  }
+    const fenced = inside.has(i + 1) || mdx.inside.has(i) || loose.inside.has(i);
+    if (fenced && MARKER_LIKE.test(ln)) {
+      throw new UnsupportedPlateBlock(
+        `markstay marker inside a code fence: ${JSON.stringify(ln)} ` +
+          `(cannot be re-wrapped as a Plate <block>)`
+      );
+    }
+  });
+}
+
+/** A backtick fence's info string holds no backtick (CommonMark 4.5). */
+const isFenceOpener = (line, run) =>
+  run[0] === "~" || !line.slice(line.indexOf(run) + run.length).includes("`");
+
+/**
+ * Fences as MDX reads them, opening and closing at any indentation. `inside` holds the
+ * 0-based indexes of fenced lines, delimiters included; `closes` holds those of the
+ * closing lines.
+ */
+function mdxFences(lines, opens) {
+  const inside = new Set();
+  const closes = new Set();
+  let fence = null; // the opening run while a fence is open
+  lines.forEach((ln, i) => {
+    if (fence === null) {
+      const run = FENCE_OPEN_RE.exec(ln)?.[1];
+      if (!run || !opens(ln, run)) return;
+      fence = run;
+    } else if (closesMdxFence(ln, fence)) {
+      closes.add(i);
+      fence = null;
+    }
+    inside.add(i);
+  });
+  return { inside, closes };
 }
 
 /**
@@ -340,8 +375,9 @@ function assertNoMarkerInFence(norm) {
  * block that carries exactly one stay id as `<block id="x">…</block>` with a 2-space
  * indented body, dropping the marker (id-only round-trip; markstay's hash is its own
  * value-add, not Plate's to carry). Proves the mapping is lossless and lets a Plate
- * user round-trip through markstay without the content damage Plate's own deserialize
- * inflicts. Throws UnsupportedPlateBlock on an orphan/marker-in-fence/multi-id block.
+ * user round-trip through markstay with the ids and block types Plate's own deserialize
+ * does not restore. Throws UnsupportedPlateBlock on an orphan/marker-in-fence/multi-id
+ * block, or a fence that Plate's MDX reader would close early.
  *
  * @param {string} md markstay-marked Markdown.
  * @returns {string} Plate `withBlockId` Markdown (LF line endings).

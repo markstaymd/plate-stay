@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { createSlateEditor } from "platejs";
 
 import { fromPlate, toPlate, UnsupportedPlateBlock } from "./bridge.js";
-import { markstayMarkdown, deserializeStay } from "./plugin.js";
+import { markstayMarkdown, serializeStay, deserializeStay } from "./plugin.js";
 import {
   findMarkers,
   stripMarkers,
@@ -281,6 +281,164 @@ test("toPlate: marker on the fence opener (info string) fails closed", () => {
   // marker and stripMarkers would mangle the fence. Must reject, not silently convert.
   const md = "``` <!-- stay:trap hash=sha256:abcdef123456 -->\nconst x = 1;\n```\n";
   assert.throws(() => toPlate(md), UnsupportedPlateBlock);
+});
+
+// A closing fence follows CommonMark 4.5: at most three leading spaces, the opener's
+// character, at least its length, and no info string. Any other line is content.
+const NOT_A_CLOSE = {
+  "shorter run": ["````", "```"],
+  "over-indented shorter run": ["`````", "    ````"],
+  "other character": ["```", "~~~"],
+  "run with an info string": ["```", "```js"],
+  "shorter tilde run": ["~~~~", "~~~"],
+  "backticks in a tilde fence": ["~~~", "```"],
+};
+// Content in CommonMark, but MDX has no indented code, so Plate closes the fence here.
+const CLOSES_ONLY_IN_MDX = {
+  "over-indented longer run": ["```", "    ````"],
+  "over-indented equal run": ["```", "    ```"],
+  "tab-indented run": ["```", "\t```"],
+  "over-indented tilde run": ["~~~", "    ~~~~"],
+};
+const wrapFence = (body) =>
+  `<block id="fence00001">\n${body.replace(/^/gm, "  ")}\n</block>\n`;
+
+for (const [label, [fence, inner]] of Object.entries(NOT_A_CLOSE)) {
+  test(`a fence holding a non-closing line round-trips: ${label}`, () => {
+    const body = `${fence}\n${inner}\n${fence}`;
+    const out = fromPlate(wrapFence(body));
+    assert.equal(stripMarkers(out).trimEnd(), body);
+    assert.equal(toPlate(out), wrapFence(body));
+    assert.deepEqual(deserializeStay(reader(), out).map((n) => [n.type, n.id]),
+      [["code_block", "fence00001"]]);
+  });
+}
+
+for (const [label, [fence, inner]] of Object.entries(CLOSES_ONLY_IN_MDX)) {
+  test(`toPlate refuses a fence Plate would close early: ${label}`, () => {
+    const body = `${fence}\n${inner}\n${fence}`;
+    // Why it is refused: Plate reads no identified code block out of the wrapped form.
+    const native = reader().api.markdown.deserialize(wrapFence(body));
+    assert.ok(native.every((n) => n.id === undefined));
+    // fromPlate's output is sound CommonMark, so the refusal belongs to the way back.
+    const out = fromPlate(wrapFence(body));
+    assert.equal(stripMarkers(out).trimEnd(), body);
+    assert.throws(() => toPlate(out), /over-indented fence run/);
+    assert.throws(() => deserializeStay(reader(), out), UnsupportedPlateBlock);
+    // Two such lines pair up in MDX, which would split the block in two.
+    for (const indent of ["", " ", "  ", "   "]) {
+      const paired = [indent + fence, inner, inner, indent + fence, "<!-- stay:realId0001 -->"];
+      assert.throws(() => toPlate(paired.join("\n")), /over-indented fence run/);
+    }
+  });
+}
+
+test("Plate's own fence around an over-indented run round-trips", () => {
+  // The serializer lengthens the outer fence, so Plate never writes the refused shape.
+  const children = [{ type: "code_line", children: [{ text: "    ````" }] }];
+  const editor = createSlateEditor({
+    plugins: [markstayMarkdown],
+    value: [{ type: "code_block", id: "fence00001", children }],
+  });
+  const out = serializeStay(editor);
+  assert.match(out, /^`{5}\n    ````\n`{5}\n<!-- stay:fence00001 /);
+  const back = deserializeStay(reader(), out);
+  assert.deepEqual(back.map((n) => [n.type, n.id]), [["code_block", "fence00001"]]);
+  assert.deepEqual(back[0].children, children);
+});
+
+for (const [label, [fence, inner]] of Object.entries({ ...NOT_A_CLOSE, ...CLOSES_ONLY_IN_MDX })) {
+  test(`a non-closing line does not end the fence: ${label}`, () => {
+    // The marker after it is fence content, whether or not the fence closes later.
+    const shown = `${fence}\n${inner}\n<!-- stay:shown00001 -->\n`;
+    for (const md of [shown, `${shown}${fence}\n<!-- stay:realId0001 -->\n`]) {
+      assert.throws(() => toPlate(md), /inside a code fence/);
+    }
+    // fromPlate would otherwise write its marker inside the still-open fence.
+    assert.throws(() => fromPlate(wrapFence(`${fence}\n${inner}`)), UnsupportedPlateBlock);
+  });
+}
+
+test("fromPlate refuses a body that leaves a fence open, whatever it starts with", () => {
+  for (const body of ["```\ncode\n```\n```", "# Title\n```", "Prose\n~~~\ncode", "> quote\n```"]) {
+    assert.throws(() => fromPlate(wrapFence(body)), /leaves a code fence unclosed/, body);
+  }
+});
+
+test("fromPlate still converts a body that is indented code showing a fence", () => {
+  // Not a fence in CommonMark, so the marker after it is a real one.
+  const body = "    ```\n    code\n    ```";
+  const out = fromPlate(wrapFence(body));
+  assert.equal(stripMarkers(out).trimEnd(), body);
+  assert.deepEqual(findMarkers(out).map((m) => m.id), ["fence00001"]);
+  assert.deepEqual(deserializeStay(reader(), out).map((n) => [n.type, n.id]),
+    [["code_block", "fence00001"]]);
+});
+
+test("toPlate: a close of up to three spaces, or longer than the opener, ends the fence", () => {
+  for (const [open, close] of [["```", "   ```"], ["```js", "````` \t"], ["~~~", "  ~~~~"]]) {
+    const md = `${open}\ncode\n${close}\n<!-- stay:realId0001 -->\n`;
+    assert.match(toPlate(md), /^<block id="realId0001">/);
+  }
+});
+
+const MARKER_IN_FENCE = {
+  "tilde fence": "~~~\n<!-- stay:shown00001 -->\n~~~\n",
+  "tilde fence info string": "~~~ <!-- stay:shown00001 -->\ncode\n~~~\n",
+  "MDX marker form": "```\n{/* stay:shown00001 */}\n```\n",
+  "unclosed fence": "```\ncode\n<!-- stay:shown00001 -->\n",
+  "unclosed tilde fence, after a blank line": "~~~\ncode\n\n<!-- stay:shown00001 -->\n",
+  "fence after an indented code line showing a fence":
+    "    ```\n\n```\n<!-- stay:shown00001 -->\n```\n",
+  "between over-indented runs that pair up in MDX":
+    "```\n    ```\n<!-- stay:shown00001 -->\n    ```\n```\n",
+  // Inside a list item, indentation counts from the item's content column, so a fence can
+  // open and close four or more columns in.
+  "fence indented four spaces in a list item":
+    "1.  item\n\n    ```\n    <!-- stay:shown00001 -->\n    ```\n",
+  "tab-indented fence in a list item": "- item\n\n\t```\n\t<!-- stay:shown00001 -->\n\t```\n",
+  "second fence in a list item, the first closed at column four":
+    "- item\n  ```\n  code\n    ```\n  ```\n  <!-- stay:shown00001 -->\n  ```\n",
+};
+for (const [label, md] of Object.entries(MARKER_IN_FENCE)) {
+  test(`toPlate refuses a marker in a fence: ${label}`, () => {
+    assert.throws(() => toPlate(md + "<!-- stay:realId0001 -->\n"), /inside a code fence/);
+  });
+}
+
+test("toPlate: a column-zero opener is not reported as an over-indented run", () => {
+  // "```a` b" opens no fence (a backtick in the info string), so line two does.
+  const md = "```a` b\n```\n<!-- stay:shown00001 -->\n```\n<!-- stay:realId0001 -->\n";
+  assert.throws(() => toPlate(md), /marker inside a code fence/);
+});
+
+test("toPlate refuses an over-indented run whatever list-like line comes before it", () => {
+  const fence = "  ~~~\n    ~~~\n    ~~~\n  ~~~\n<!-- stay:fence00001 -->\n";
+  for (const md of [
+    fence.replace("  ~~~\n", "  ~~~\n- x\n"), // inside the fence
+    `- item\n<!-- stay:list00001 -->\n\nProse.\n<!-- stay:para00001 -->\n\n${fence}`,
+  ]) {
+    assert.throws(() => toPlate(md), /over-indented fence run/);
+  }
+});
+
+test("toPlate refuses a list item's fence that closes four columns in (accepted limit)", () => {
+  // Two past the item's content column, so a close to CommonMark, but the core's line rule
+  // does not track list items.
+  const md = "- item <!-- stay:list00001 -->\n  ```\n  code\n    ```\n";
+  assert.throws(() => toPlate(md), /over-indented fence run/);
+});
+
+test("toPlate refuses a fence only Plate opens, after a run with a backtick in its info", () => {
+  // CommonMark reads both lines as a paragraph; MDX opens a fence on the second, which
+  // would swallow the wrapper's closing tag.
+  const md = "```a` b\n    ```\n<!-- stay:realId0001 -->\n";
+  assert.throws(() => toPlate(md), /marker inside a code fence/);
+});
+
+test("toPlate: a run inside a longer or different fence is not reported as a close", () => {
+  const md = "```a` b\n~~~~\n    ```\n~~~~\n<!-- stay:realId0001 -->\n";
+  assert.throws(() => toPlate(md), /marker inside a code fence/);
 });
 
 test("toPlate: block with no stay id fails closed", () => {

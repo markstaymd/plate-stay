@@ -48,9 +48,13 @@ child stay to its container or discard its child evidence during conversion.
 Plate's `@platejs/markdown` `serialize({ withBlockId: true })` wraps each block as
 an MDX flow element, `<block id="…">…</block>` with a 2-space-indented body, "to
 enable AI comment tracking". It is **serialize-only**: Plate's own deserialize
-recovers no ids and corrupts content (headings, code, and quotes flatten to
-paragraphs; inline marks drop). So the ids exist on the way out but there is no
-sound way back in, and the visible wrapper leaks into the Markdown.
+recovers no ids and turns each wrapper into a paragraph of literal `<block …>` text,
+so a heading, code block or quote inside it loses its type. Through
+`@platejs/markdown` 53.3.17 that paragraph also flattens the content and drops inline
+marks, so re-importing corrupts the document. From 53.3.18 it keeps the source as raw
+text and writes it back on save, which stops the corruption and still restores no id
+and no block type. So the ids exist on the way out but there is no sound way back in,
+and the visible wrapper leaks into the Markdown.
 
 markstay supplies the missing half: a stable id ([SPEC §6](https://markstay.org)),
 a body hash as drift evidence (§8), and §9 recovery, all carried in an invisible
@@ -116,10 +120,10 @@ checkDrift(editor);           // [{ id, was, now }] for each block changed since
 ```
 
 It supplies the two halves Plate's `withBlockId` leaves out: a **reader** (a `rules.block`
-deserializer restores `node.id` and the block's real type, where native Plate flattens the
-wrapper to literal text and loses the id) and a **drift signal** (the §8 body hash, so a
-comment bound to a block can tell when that block changed , the point of "AI comment
-tracking"). Same fail-closed subset as the bridge.
+deserializer restores `node.id` and the block's real type, where native Plate turns the
+wrapper into a paragraph of literal text and restores neither) and a **drift signal** (the
+§8 body hash, so a comment bound to a block can tell when that block changed , the point of
+"AI comment tracking"). Same fail-closed subset as the bridge.
 
 ## Supported subset (v1)
 
@@ -143,6 +147,13 @@ facts, not gaps to paper over:
   would bind the wrong chunk.
 - **Tables, thematic breaks, raw HTML blocks, unclosed fences.** Not validated
   against Plate's wrapping, and an unclosed fence would swallow the trailing marker.
+- **A fence holding an over-indented fence run, in `toPlate` only.** markstay reads a line
+  indented four or more columns that is a run of the fence's own character, at least as
+  long as the opener, as code, so `fromPlate` accepts it. Plate reads MDX, which closes the
+  fence there, and the block can come back without its id. Plate itself writes a longer
+  outer fence around such a line, and that form round-trips. The check does not track list
+  items, so it also refuses a list item's fence that opens at most three spaces in and
+  closes four or more columns in.
 
 Failing closed is the point: it is the opposite of Plate's deserialize, which
 flattens what it cannot represent.
