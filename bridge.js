@@ -97,6 +97,27 @@ export class UnsupportedPlateBlock extends Error {
   }
 }
 
+const BYTE_ORDER_MARK = "\uFEFF";
+
+/**
+ * Split off one leading byte-order mark, which is not part of the document (SPEC §5.7),
+ * as `[mark, text]`; the caller puts it back in front of its output. The split is made
+ * here because a `markstay` core below 0.17 reads the mark as text.
+ *
+ * A second mark is text to the spec. A core from 0.17 sets one aside itself, so `text`
+ * would lose it there and keep it below, and a document with two is refused instead.
+ */
+function splitByteOrderMark(md) {
+  if (!md.startsWith(BYTE_ORDER_MARK)) return ["", md];
+  const text = md.slice(1);
+  if (text.startsWith(BYTE_ORDER_MARK)) {
+    throw new UnsupportedPlateBlock(
+      "document opens with two byte-order marks; only the first is set aside (SPEC §5.7)"
+    );
+  }
+  return [BYTE_ORDER_MARK, text];
+}
+
 /** True if a fenced block (first line a fence opener) has a matching closing fence. */
 function fenceClosed(lines) {
   const open = FENCE_OPEN_RE.exec(lines[0]);
@@ -126,7 +147,9 @@ function classifyBlock(content) {
   const first = lines[0];
   if (LIST_ITEM_RE.test(first)) return "list";
   // Whatever the block starts with, a marker after a fence left open is its content.
-  if (fenceState(content).openAfter.has(lines.length)) return "unclosed-fence";
+  // The empty first line keeps a U+FEFF opening the block text: as the first character of
+  // what `fenceState` is given, a core from 0.17 takes it for a document's mark (SPEC §5.7).
+  if (fenceState("\n" + content).openAfter.has(lines.length + 1)) return "unclosed-fence";
   if (HEADING_RE.test(first)) return "heading";
   if (first.startsWith(">")) return "blockquote";
   if (FENCE_OPEN_RE.test(first)) return fenceClosed(lines) ? "fence" : "unclosed-fence";
@@ -198,11 +221,16 @@ function assertResavedBlock(content, kind, id) {
  * mint; Plate's default `nanoid(10)` is §6-valid). Throws UnsupportedPlateBlock on any
  * wrapper outside the supported subset, on a duplicate id, or on stray content.
  *
+ * A leading byte-order mark stays the first character of the output, and none is added
+ * (SPEC §5.7): where the first block's own text opens with U+FEFF, a blank line goes above
+ * it, so the character is still text when the output is read back.
+ *
  * @param {string} md Plate `withBlockId` output, including a plain editor's re-save.
  * @returns {string} plain Markdown + markstay markers (LF line endings).
  */
 export function fromPlate(md) {
-  const lines = md.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const [mark, text] = splitByteOrderMark(md);
+  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const rendered = [];
   const seenIds = new Set();
   let i = 0;
@@ -301,7 +329,10 @@ export function fromPlate(md) {
     rendered.push(content + "\n" + formatMarker({ id, hash: hex, syntax: "html" }));
   }
 
-  return rendered.length ? rendered.join("\n\n") + "\n" : "";
+  // A blank line first keeps a U+FEFF that opens the first block text: as the first
+  // character it would be read back as a byte-order mark (SPEC §5.7).
+  const lead = rendered[0]?.startsWith(BYTE_ORDER_MARK) ? "\n" : "";
+  return mark + lead + (rendered.length ? rendered.join("\n\n") + "\n" : "");
 }
 
 // Code-fence-aware guard. `toPlate` output crosses two readers that close a fence
@@ -377,13 +408,15 @@ function mdxFences(lines, opens) {
  * value-add, not Plate's to carry). Proves the mapping is lossless and lets a Plate
  * user round-trip through markstay with the ids and block types Plate's own deserialize
  * does not restore. Throws UnsupportedPlateBlock on an orphan/marker-in-fence/multi-id
- * block, or a fence that Plate's MDX reader would close early.
+ * block, or a fence that Plate's MDX reader would close early. A leading byte-order mark
+ * stays in front of the first wrapper, and a document with two is refused (SPEC §5.7).
  *
  * @param {string} md markstay-marked Markdown.
  * @returns {string} Plate `withBlockId` Markdown (LF line endings).
  */
 export function toPlate(md) {
-  const norm = md.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const [mark, text] = splitByteOrderMark(md);
+  const norm = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   assertNoMarkerInFence(norm);
 
   const wrapped = [];
@@ -427,5 +460,5 @@ export function toPlate(md) {
     wrapped.push(`<block id="${ids[0]}">\n${indented}\n</block>`);
   }
 
-  return wrapped.length ? wrapped.join("\n\n") + "\n" : "";
+  return mark + (wrapped.length ? wrapped.join("\n\n") + "\n" : "");
 }

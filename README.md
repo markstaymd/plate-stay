@@ -4,7 +4,7 @@
 [![bundle size](https://img.shields.io/bundlephobia/minzip/plate-stay)](https://bundlephobia.com/package/plate-stay)
 [![tests](https://img.shields.io/github/actions/workflow/status/markstaymd/plate-stay/test.yml?label=tests)](https://github.com/markstaymd/plate-stay/actions/workflows/test.yml)
 [![types](https://img.shields.io/badge/types-included-blue)](https://www.typescriptlang.org/)
-[![spec](https://img.shields.io/badge/spec-v1.12-blue)](https://markstay.org)
+[![spec](https://img.shields.io/badge/spec-v1.13-blue)](https://markstay.org)
 [![License](https://img.shields.io/npm/l/plate-stay)](./LICENSE)
 
 A fail-closed bridge between [Plate](https://platejs.org)'s `withBlockId` Markdown
@@ -37,6 +37,19 @@ wrappers and table wrappers with `UnsupportedPlateBlock`. Child identity
 (§§5.5-5.6) is optional under §16 and is not implemented by this adapter. Neither
 list-item carriers nor table-row carriers can be written here, so §3.4's
 carrier refusals are unreachable.
+
+## A leading byte-order mark (§5.7)
+
+One U+FEFF at the start of a file is not part of the document. `fromPlate` and `toPlate`
+set it aside, convert the text after it, and put it back as the first character, so the
+result behind a mark is the result without one. The bridge does this itself, so it holds
+for every `markstay` version in the package's range. Neither function adds a mark: where
+the first block's own text opens with U+FEFF, `fromPlate` writes a blank line above it, so
+the character is still text when the file is read back. Both reject a document that opens
+with two marks, with `UnsupportedPlateBlock`. An editor value has
+no place for the mark, so `deserializeStay` reads past it and `serializeStay` writes none.
+
+## Child identity (§16)
 
 `toPlate` rejects a document containing a marker with the exact `subhash` key,
 including an invalid value, because the bridge has no child-identity mapping.

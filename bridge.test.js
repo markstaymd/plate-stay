@@ -505,3 +505,79 @@ test("fromPlate: a first wrapper that opens a frontmatter-shaped span fails clos
     }
   }
 });
+
+// --- A leading byte-order mark (SPEC.md §5.7, v1.13) --------------------------
+//
+// The bridge sets it aside itself, because the cores its range allows disagree about it:
+// one below 0.17 reads the mark as text. So nothing here asks the core to read one.
+
+const MARK = "\uFEFF";
+
+test("byte-order mark: both directions keep one first, and convert what follows as without it", () => {
+  const plate = fixture("supported.withblockid.md");
+  const stay = fromPlate(plate);
+  for (const eol of ["\n", "\r\n", "\r"]) {
+    const ends = (md) => md.replaceAll("\n", eol);
+    assert.equal(fromPlate(MARK + ends(plate)), MARK + stay);
+    assert.equal(fromPlate(MARK + ends(RESAVED)), MARK + fromPlate(RESAVED));
+    assert.equal(toPlate(MARK + ends(stay)), MARK + toPlate(stay));
+  }
+  assert.equal(fromPlate(toPlate(MARK + stay)), MARK + stay);
+  for (const convert of [fromPlate, toPlate]) {
+    assert.ok(!convert(convert === toPlate ? stay : plate).includes(MARK), "none is added");
+    for (const empty of ["", "\n", "\r\n \r\n"]) assert.equal(convert(MARK + empty), MARK);
+  }
+});
+
+test("byte-order mark: toPlate reads line 1 after it", () => {
+  const cases = [
+    ["```\ncode\n```\n<!-- stay:f1 -->\n\nText.\n<!-- stay:p1 -->\n", ["f1", "p1"]],
+    ["---\ntitle: t\n---\n\nText.\n<!-- stay:p1 -->\n", ["p1"]],
+  ];
+  for (const [md, ids] of cases) {
+    const out = toPlate(MARK + md);
+    assert.equal(out, MARK + toPlate(md));
+    assert.deepEqual([...out.matchAll(/<block id="(.*?)">/g)].map((m) => m[1]), ids);
+  }
+  // Every refusal holds behind it, a marker inside a fence that opens on line 1 included.
+  for (const md of ["```\n<!-- stay:x -->\n```\n<!-- stay:f1 -->\n", "<!-- stay:o -->\n"]) {
+    assert.throws(() => toPlate(MARK + md), UnsupportedPlateBlock, md);
+  }
+});
+
+test("byte-order mark: a document that opens with two is refused, either way", () => {
+  const plate = '<block id="p1">\n  Text.\n</block>\n';
+  for (const [convert, md] of [[fromPlate, plate], [toPlate, fromPlate(plate)], [fromPlate, ""], [toPlate, ""]]) {
+    assert.throws(
+      () => convert(MARK + MARK + md),
+      (e) => e instanceof UnsupportedPlateBlock && /two byte-order marks/.test(e.message)
+    );
+  }
+});
+
+test("byte-order mark: a block whose text opens with U+FEFF converts both ways, first or later", () => {
+  const block = (id, body) => `<block id="${id}">\n  ${body}\n</block>\n`;
+  for (const lead of ["", MARK]) {
+    for (const md of [block("p1", `${MARK}Text.`), `<block id="p1">\n\n${MARK}Text.\n\n</block>\n`]) {
+      // As the first character it would read back as a mark, so a blank line goes first.
+      const stay = fromPlate(lead + md);
+      assert.ok(stay.startsWith(`${lead}\n${MARK}Text.\n<!-- stay:p1 hash=`), JSON.stringify(stay));
+      assert.equal(toPlate(stay), lead + block("p1", `${MARK}Text.`));
+      assert.equal(fromPlate(toPlate(stay)), stay);
+    }
+  }
+  // Elsewhere it is ordinary text, and so is a line it opens: no fence, no heading.
+  const later = `${block("p1", "Text.")}\n${block("p2", `${MARK}\`\`\` text`)}\n${block("p3", `a ${MARK}b`)}`;
+  const stay = fromPlate(later);
+  assert.match(stay, /\n\n\uFEFF``` text\n<!-- stay:p2 /);
+  assert.equal(toPlate(stay), later);
+});
+
+test("byte-order mark: deserializeStay reads past one", () => {
+  const stay = fromPlate(fixture("supported.withblockid.md"));
+  const read = (md) =>
+    deserializeStay(createSlateEditor({ plugins: [markstayMarkdown], value: [] }), md);
+  assert.deepEqual(read(MARK + stay), read(stay));
+  assert.deepEqual(read(MARK + stay).map((n) => n.id), SUPPORTED_IDS);
+  assert.throws(() => read(MARK + MARK + stay), UnsupportedPlateBlock);
+});
